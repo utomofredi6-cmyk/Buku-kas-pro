@@ -3550,6 +3550,133 @@
             showToast('Cadangan JSON berhasil disimpan.', 'success');
         }
 
+        function inferAccountType(acc) {
+            if (acc.type && ['bank', 'pocket', 'ewallet', 'cash'].includes(acc.type)) {
+                return acc.type;
+            }
+            const nameLower = String(acc.name || '').toLowerCase();
+            if (/(bank|bca|bri|bni|mandiri|bsi|cimb|danamon|permata|btn|jago|blu|seabank)/i.test(nameLower)) return 'bank';
+            if (/(gopay|ovo|dana|shopeepay|linkaja|qris|wallet|ewallet)/i.test(nameLower)) return 'ewallet';
+            if (/(kantong|tabungan|darurat|simpanan|pocket|pos)/i.test(nameLower)) return 'pocket';
+            return 'cash';
+        }
+
+        function normalizeRestoredBackup(rawParsed) {
+            if (!rawParsed || typeof rawParsed !== 'object') {
+                throw new Error('Isi file bukan objek JSON yang valid.');
+            }
+
+            // Buka pembungkus data jika berasal dari format cadangan bersarang (data / state / payload)
+            let root = rawParsed;
+            if (rawParsed.data && typeof rawParsed.data === 'object' && !Array.isArray(rawParsed.data)) {
+                root = rawParsed.data;
+            } else if (rawParsed.state && typeof rawParsed.state === 'object' && !Array.isArray(rawParsed.state)) {
+                root = rawParsed.state;
+            } else if (rawParsed.payload && typeof rawParsed.payload === 'object' && !Array.isArray(rawParsed.payload)) {
+                root = rawParsed.payload;
+            }
+
+            let rawTxList = null;
+            if (Array.isArray(root)) {
+                rawTxList = root;
+            } else if (Array.isArray(root.transactions)) {
+                rawTxList = root.transactions;
+            } else if (Array.isArray(root.transaksi)) {
+                rawTxList = root.transaksi;
+            } else if (Array.isArray(root.items)) {
+                rawTxList = root.items;
+            } else if (root.transactions && typeof root.transactions === 'object') {
+                rawTxList = Object.values(root.transactions);
+            }
+
+            const rawAccList = Array.isArray(root.accounts)
+                ? root.accounts
+                : (Array.isArray(root.wallets) ? root.wallets : (Array.isArray(root.rekening) ? root.rekening : null));
+
+            if (!rawTxList && !rawAccList) {
+                throw new Error('File JSON tidak berisi daftar transaksi maupun rekening BukuKas.');
+            }
+
+            const palette = ['#10b981', '#2563eb', '#8b5cf6', '#06b6d4', '#f59e0b', '#ec4899'];
+            const normalizedAccounts = (rawAccList && rawAccList.length > 0)
+                ? rawAccList.map((acc, idx) => ({
+                    id: String(acc.id || generateId('acc') + '_' + idx),
+                    name: String(acc.name || acc.nama || `Rekening ${idx + 1}`),
+                    type: inferAccountType(acc),
+                    initialBalance: Number(acc.initialBalance ?? acc.balance ?? acc.saldoAwal ?? acc.saldo_awal ?? 0) || 0,
+                    note: String(acc.note || acc.catatan || acc.description || ''),
+                    color: acc.color || palette[idx % palette.length]
+                }))
+                : JSON.parse(JSON.stringify(appState.accounts));
+
+            const defaultAccId = normalizedAccounts[0].id;
+            const resolveAccountId = (val) => {
+                if (!val) return defaultAccId;
+                const strVal = String(val);
+                const byId = normalizedAccounts.find(a => a.id === strVal);
+                if (byId) return byId.id;
+                const byName = normalizedAccounts.find(a => a.name.toLowerCase() === strVal.toLowerCase());
+                if (byName) return byName.id;
+                return defaultAccId;
+            };
+
+            const allValidCatIds = new Set([
+                ...DEFAULT_CATEGORIES.income.map(c => c.id),
+                ...DEFAULT_CATEGORIES.expense.map(c => c.id)
+            ]);
+
+            const normalizedTransactions = (rawTxList || []).map((tx, idx) => {
+                const rawType = String(tx.type || tx.jenis || 'expense').toLowerCase();
+                let type = 'expense';
+                if (rawType === 'income' || rawType === 'masuk' || rawType === 'pemasukan') type = 'income';
+                else if (rawType === 'transfer' || rawType === 'pindah') type = 'transfer';
+
+                let dateStr = String(tx.date || tx.tanggal || getTodayISO()).slice(0, 10);
+                const dmyMatch = dateStr.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})$/);
+                if (dmyMatch) {
+                    dateStr = `${dmyMatch[3]}-${dmyMatch[2].padStart(2, '0')}-${dmyMatch[1].padStart(2, '0')}`;
+                }
+
+                const rawCat = String(tx.categoryId || tx.category || tx.kategori || '');
+                let categoryId = type === 'transfer' ? 'transfer' : (type === 'income' ? 'inc_lain' : 'exp_lain');
+                if (type !== 'transfer') {
+                    if (allValidCatIds.has(rawCat)) {
+                        categoryId = rawCat;
+                    } else {
+                        const detected = detectCategoryAndType(`${rawCat} ${tx.note || tx.description || ''}`);
+                        categoryId = detected.type === type ? detected.categoryId : categoryId;
+                    }
+                }
+
+                const accountId = resolveAccountId(tx.accountId || tx.account || tx.walletId || tx.wallet);
+                const toAccountId = type === 'transfer'
+                    ? resolveAccountId(tx.toAccountId || tx.toAccount || tx.toWalletId || tx.toWallet)
+                    : null;
+
+                return {
+                    id: String(tx.id || generateId('tx') + '_' + idx),
+                    date: dateStr,
+                    type: type,
+                    accountId: accountId,
+                    toAccountId: toAccountId,
+                    categoryId: categoryId,
+                    amount: Math.abs(Number(tx.amount ?? tx.nominal ?? 0)) || 0,
+                    note: String(tx.note || tx.description || tx.desc || tx.keterangan || 'Transaksi Pulihan'),
+                    createdAt: Number(tx.createdAt) || (Date.now() + idx)
+                };
+            }).filter(tx => tx.amount > 0);
+
+            const normalizedBudgets = (root.budgets && typeof root.budgets === 'object' && !Array.isArray(root.budgets))
+                ? root.budgets
+                : ((root.anggaran && typeof root.anggaran === 'object') ? root.anggaran : {});
+
+            return {
+                accounts: normalizedAccounts,
+                transactions: normalizedTransactions,
+                budgets: normalizedBudgets
+            };
+        }
+
         function restoreJSON(event) {
             const file = event.target.files[0];
             if (!file) return;
@@ -3557,21 +3684,33 @@
             const reader = new FileReader();
             reader.onload = async (e) => {
                 try {
-                    const parsed = JSON.parse(e.target.result);
-                    if (!Array.isArray(parsed.transactions)) {
-                        throw new Error('Format file cadangan tidak valid.');
-                    }
-                    if (Array.isArray(parsed.accounts) && parsed.accounts.length > 0) {
-                        appState.accounts = parsed.accounts;
-                    }
-                    appState.transactions = parsed.transactions;
-                    appState.budgets = parsed.budgets || {};
+                    const cleanText = String(e.target.result || '').replace(/^\uFEFF/, '').trim();
+                    const parsed = JSON.parse(cleanText);
+                    const restored = normalizeRestoredBackup(parsed);
+
+                    const oldTxIds = appState.transactions.map(t => `tx_${t.id}`);
+                    const oldAccIds = appState.accounts.map(a => `acc_${a.id}`);
+
+                    appState.accounts = restored.accounts;
+                    appState.transactions = restored.transactions;
+                    appState.budgets = restored.budgets;
 
                     sortAndRecalculateLedger();
                     populateSelectOptions();
                     refreshAllViews();
+
+                    const newIdSet = new Set([
+                        ...appState.transactions.map(t => `tx_${t.id}`),
+                        ...appState.accounts.map(a => `acc_${a.id}`)
+                    ]);
+                    for (const oldId of [...oldTxIds, ...oldAccIds]) {
+                        if (!newIdSet.has(oldId)) {
+                            await deleteItemFromCloud(oldId);
+                        }
+                    }
                     await pushEntireStateToCloud();
-                    showToast('Data berhasil dipulihkan dari file JSON!', 'success');
+
+                    showToast(`Berhasil memulihkan ${restored.transactions.length} transaksi & ${restored.accounts.length} rekening!`, 'success');
                 } catch (err) {
                     showToast('Gagal memulihkan file JSON: ' + err.message, 'danger');
                 } finally {
